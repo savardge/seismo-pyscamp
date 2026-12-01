@@ -108,3 +108,21 @@ def test_aligned_event_times_with_eqcorrscan_alignment():
     reported = aligned_event_times(trace_starts, true_events, shifts)
     np.testing.assert_allclose(reported - true_events, 0, rtol=0, atol=1.5 / FS)
     assert np.all((lb - np.asarray(shifts)) - true_events < -0.9)
+
+
+def test_empty_combined_table_gives_no_groups(tmp_path):
+    # step3_combine writes a header-only table when no detection matches on all
+    # three components; step 4 used to crash on it with IndexError (merged[:, 0]).
+    csv = tmp_path / "x_y_STA_COMBINED_100Hz_win50samp_detections.csv"
+    csv.write_text("time1,time2,mpval,prominence,peak_std_sec,DPZ,time2_x,mpval_x,"
+                   "prominence_x,peak_std_sec_x,DPN,time2_y,mpval_y,prominence_y,peak_std_sec_y,DPE\n")
+    df, dfref, groups = extract(str(csv))
+    assert len(df) == 0 and len(dfref) == 0 and groups == []
+
+
+def test_single_pair_gives_one_group(tmp_path):
+    # One linked pair: two windows, one family of two members
+    csv = tmp_path / "x_y_STA_detections.csv"
+    _write_detections(csv, [(100.0, 500.0)])
+    df, dfref, groups = extract(str(csv))
+    assert len(dfref) == 2 and len(groups) == 1 and len(groups[0].nodes) == 2

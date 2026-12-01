@@ -1,4 +1,7 @@
 from obspy import Stream, read
+# day_directory() resolves either archive layout (YYYYMMDD/ or YYYY/DDD/),
+# so this script finds waveforms on both work-lumidas-1 and Glados.
+from seiscamp.data import day_directory
 import os
 import matplotlib.dates as mdates
 import numpy as np
@@ -11,10 +14,19 @@ from networkx.algorithms.components import *
 import matplotlib.pyplot as plt
 import sys
 
-wf_dir = "/home/gilbert_lab/cami_frs/all_daily_symlinks"
-doplot = False
+# Settings come from the environment (set by the run scripts), so the same
+# file runs on work-lumidas-1 and on Glados. Nothing here reads sys.argv:
+# the command line is parsed in main(), which keeps this module importable
+# by the tests.
+wf_dir = os.environ.get("SEISCAMP_WF_DIR", "/mnt/cmc3")
+doplot = os.environ.get("SEISCAMP_PLOT", "") not in ("", "0", "false")
 dowrite = True
-output_dir = "/home/genevieve.savard/seismo-pyscamp/scripts_frs/detections_times/"
+output_dir = os.environ.get(
+    "SEISCAMP_DET_TIMES",
+    os.path.expanduser("~/seismo-pyscamp/scripts_frs/detections_times"))
+# Station code of the detections file being processed. Set by main(); the
+# waveform helpers below (get_day_stream, get_window) read it.
+sta = None
 
 def merge_intervals(intervals):
     """
@@ -44,7 +56,9 @@ def merge_intervals(intervals):
                 merged[-1] = np.array([lower[0], upper_bound])  # replace by merged interval
             else:
                 merged.append(higher)
-    return np.array(merged)
+    # reshape keeps the (n, 2) shape when there are no intervals: np.array([])
+    # would be 1-D and merged[:, 0] would raise IndexError.
+    return np.array(merged, dtype=float).reshape(-1, 2)
 
 def idx_to_windows(idx1, idx2, tol=10):
     """
@@ -90,7 +104,25 @@ def aligned_event_times(trace_starts, tevent, shifts):
     return anchor + np.median(np.asarray(tevent, dtype=float) - anchor)
 
 def extract(input_csv):
+    """
+    Read a combined detections table and group its detection windows into families.
+
+    :type input_csv: str
+    :param input_csv: Path to a ``*_COMBINED_*_detections.csv`` file from step 3.
+    :return: ``(df, dfref, groups)``: the pairs with their window ids, one row per
+        merged window (bounds and event time), and the families as networkx graphs.
+        A table with no detections (header only) returns empty tables and no
+        groups, so step 4 writes a header-only times file instead of failing.
+    """
     df = pd.read_csv(input_csv)
+
+    if len(df) == 0:
+        # step3_combine keeps only detections found on the N, E and Z
+        # components within 2 s of each other; when none match it writes a
+        # header-only table (quiet days, or one noisy component).
+        print("No detections in this table: nothing to group.")
+        dfref = pd.DataFrame(columns=["lb", "ub", "window_id", "tub", "tlb", "tevent"])
+        return df, dfref, []
 
     # Add timestamps (keep sub-second precision: time1/time2 are envelope-stack peaks)
     ts1 = np.array([UTCDateTime(t).timestamp for t in df.time1.values])
@@ -159,16 +191,85 @@ def extract(input_csv):
     return df, dfref, groups
 
 
+# ---------------------------------------------------------------------------
+# Waveform access: read each station-day ONCE, slice windows in memory.
+#
+# The original loop called obspy.read(file, starttime, endtime) twice per
+# detection. ObsPy's SAC reader has to read the whole daily file (172 MB at
+# 500 Hz) before trimming, so a station with 20,000 detections re-read
+# ~7 TB over NFS and step 4 took hours. The caches below hold the raw,
+# unfiltered day Stream (all components) and the per-day station count;
+# each window is a copy of a slice, so the in-place detrend/filter never
+# touches the cached data. Day boundaries behave as before: a window is cut
+# from the day that contains its start time only.
+# ---------------------------------------------------------------------------
+_day_stream_cache = {}   # "YYYYMMDD" -> raw obspy Stream of this station's files
+_day_nsta_cache = {}     # "YYYYMMDD" -> number of stations with a Z file that day
+
+
+def get_day_stream(t):
+    """
+    Return the raw (unfiltered) Stream of all components of station ``sta``
+    for the day containing time ``t``, reading the daily files only once.
+
+    :type t: :class:`~obspy.core.utcdatetime.UTCDateTime`
+    :param t: Any time within the wanted day (UTC).
+    :rtype: :class:`~obspy.core.stream.Stream`
+    """
+    key = t.strftime("%Y%m%d")
+    if key not in _day_stream_cache:
+        pattern = os.path.join(day_directory(wf_dir, t), "*%s*" % sta)
+        print(f"Reading day {key} for {sta} once: {pattern}")
+        _day_stream_cache[key] = read(pattern)
+    return _day_stream_cache[key]
+
+
+def get_window(t1, t2, channel="*"):
+    """
+    Cut a window [t1, t2] of station ``sta`` out of the cached day Stream.
+
+    Returns an independent copy, so callers may detrend/filter in place.
+    ``nearest_sample=True`` matches what ``read(..., starttime, endtime)``
+    did in the original code.
+
+    :type t1: :class:`~obspy.core.utcdatetime.UTCDateTime`
+    :param t1: Window start (UTC).
+    :type t2: :class:`~obspy.core.utcdatetime.UTCDateTime`
+    :param t2: Window end (UTC).
+    :type channel: str
+    :param channel: ObsPy channel glob, e.g. ``"*Z"`` for vertical only.
+    :rtype: :class:`~obspy.core.stream.Stream`
+    """
+    st = get_day_stream(t1).select(channel=channel)
+    return st.slice(t1, t2, nearest_sample=True).copy()
+
+
+def stations_available(t):
+    """
+    Number of stations with a vertical-component file on the day of ``t``
+    (counted once per day and cached).
+
+    :type t: :class:`~obspy.core.utcdatetime.UTCDateTime`
+    :rtype: int
+    """
+    key = t.strftime("%Y%m%d")
+    if key not in _day_nsta_cache:
+        _day_nsta_cache[key] = len(glob(os.path.join(day_directory(wf_dir, t), "*Z*")))
+    return _day_nsta_cache[key]
+
+
 def plot_3comps(stream, savefile=None):
-    nrows = np.min([len(stream.select(channel="*Z")), 100])
-    stn = stream.select(channel="*X").sort(keys=['starttime'])
-    ste = stream.select(channel="*Y").sort(keys=["starttime"])
+    stn = stream.select(channel="*N").sort(keys=['starttime'])
+    ste = stream.select(channel="*E").sort(keys=["starttime"])
     stz = stream.select(channel="*Z").sort(keys=["starttime"])
-    fig, axs = plt.subplots(nrows, 3, figsize=(16, 5*nrows))
+    nrows = np.min([len(stn), len(ste), len(stz), 20])
+    if nrows == 0:
+        return
+    fig, axs = plt.subplots(nrows, 3, figsize=(16, 5*nrows), squeeze=False)
     for k in range(nrows):
-        axs[k][0].plot_date(stn[k].times("matplotlib"), stn[k].data, "k")
-        axs[k][1].plot_date(ste[k].times("matplotlib"), ste[k].data, "k")
-        axs[k][2].plot_date(stz[k].times("matplotlib"), stz[k].data, "k")
+        axs[k][0].plot(stn[k].times("matplotlib"), stn[k].data, "k")
+        axs[k][1].plot(ste[k].times("matplotlib"), ste[k].data, "k")
+        axs[k][2].plot(stz[k].times("matplotlib"), stz[k].data, "k")
         axs[k][1].set_title(stn[k].stats.starttime)
     fig.autofmt_xdate()
     if savefile:
@@ -180,7 +281,10 @@ def plot_3comps(stream, savefile=None):
 def main():
     from eqcorrscan.utils.stacking import align_traces
 
-    input_dir = os.path.split(sys.argv[1])[0] #"/home/genevieve.savard/seismo-pyscamp/scripts_frs/detections_combined/"
+    # `sta` is module-level because get_day_stream() and get_window() use it.
+    global sta
+
+    input_dir = os.path.split(sys.argv[1])[0]
     input_csv = os.path.split(sys.argv[1])[1]
     output_file = input_csv.replace("detections.csv", "times.csv")
     sta = input_csv.split("_")[2]
@@ -206,14 +310,16 @@ def main():
             t1 = dfref.loc[dfref.window_id == node].tlb.values[0] - 4
             t2 = dfref.loc[dfref.window_id == node].tub.values[0] + 4
             #print(f"{t1}, {t2}, {t2-t1}")
-            tmp = read(os.path.join(wf_dir, t1.strftime("%Y/%j"), "*%s*Z*" % sta), starttime=t1, endtime=t2)[0]
+            # vertical component, +/- 4 s padding, for the alignment step
+            tmp = get_window(t1, t2, channel="*Z")[0]
             tmp.detrend()
             tmp.filter("highpass", freq=2)
             tmp.filter("lowpass", freq=10)
             #tmp.plot()
             trace_list.append(tmp)
             node_list.append(node)
-        shifts, ccs = align_traces(trace_list, shift_len=int(4.*100), master=False, positive=False, plot=False)
+        # shift_len is in samples: allow +/- 4 s at the raw files' actual sampling rate
+        shifts, ccs = align_traces(trace_list, shift_len=int(4. * trace_list[0].stats.sampling_rate), master=False, positive=False, plot=False)
 
         # Event times: window detection times, made consistent across the family by the alignment
         trace_starts = [tr.stats.starttime.timestamp for tr in trace_list]
@@ -222,9 +328,12 @@ def main():
 
         stream = Stream()
         for node, shift, tevent in zip(node_list, shifts, tevents):
+            # t1 only positions the 6 s waveform window used for the amplitude
+            # and the plots. The time WRITTEN to the catalogue is tevent.
             t1 = dfref.loc[dfref.window_id == node].tlb.values[0] - shift
             t2 = t1 + 6
-            tmp = read(os.path.join(wf_dir, t1.strftime("%Y/%j"), "*%s*" % sta), starttime=t1, endtime=t2)
+            # all components of the aligned 6 s window
+            tmp = get_window(t1, t2)
             tmp.detrend()
             tmp.filter("highpass", freq=2)
     #        tmp.filter("lowpass", freq=10)
@@ -232,10 +341,12 @@ def main():
             stream += tmp
 
             if dowrite:
-                nsta = len(glob(os.path.join(wf_dir, t1.strftime("%Y/%j"), "*Z*")))
+                nsta = stations_available(t1)
                 maxamp = np.max(np.abs(tmp.max()))
-                print("Adding a line to file")
-                fout.write("%s,%.0f,%d,%d\n" % (UTCDateTime(tevent).strftime("%Y-%m-%dT%H:%M:%S.%f"),maxamp,nsta,i))
+                # %.0f rounded these m/s amplitudes (~1e-9) to a column of zeros
+                fout.write("%s,%.6g,%d,%d\n" % (UTCDateTime(tevent).strftime("%Y-%m-%dT%H:%M:%S.%f"),maxamp,nsta,i))
+
+        print(f"Group {i}: wrote {len(node_list)} members")
 
         if doplot:
             num_nodes = len(node_list)
