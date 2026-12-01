@@ -56,7 +56,9 @@ def merge_intervals(intervals):
                 merged[-1] = np.array([lower[0], upper_bound])  # replace by merged interval
             else:
                 merged.append(higher)
-    return np.array(merged)
+    # reshape keeps the (n, 2) shape when there are no intervals: np.array([])
+    # would be 1-D and merged[:, 0] would raise IndexError.
+    return np.array(merged, dtype=float).reshape(-1, 2)
 
 def idx_to_windows(idx1, idx2, tol=10):
     """
@@ -102,7 +104,25 @@ def aligned_event_times(trace_starts, tevent, shifts):
     return anchor + np.median(np.asarray(tevent, dtype=float) - anchor)
 
 def extract(input_csv):
+    """
+    Read a combined detections table and group its detection windows into families.
+
+    :type input_csv: str
+    :param input_csv: Path to a ``*_COMBINED_*_detections.csv`` file from step 3.
+    :return: ``(df, dfref, groups)``: the pairs with their window ids, one row per
+        merged window (bounds and event time), and the families as networkx graphs.
+        A table with no detections (header only) returns empty tables and no
+        groups, so step 4 writes a header-only times file instead of failing.
+    """
     df = pd.read_csv(input_csv)
+
+    if len(df) == 0:
+        # step3_combine keeps only detections found on the N, E and Z
+        # components within 2 s of each other; when none match it writes a
+        # header-only table (quiet days, or one noisy component).
+        print("No detections in this table: nothing to group.")
+        dfref = pd.DataFrame(columns=["lb", "ub", "window_id", "tub", "tlb", "tevent"])
+        return df, dfref, []
 
     # Add timestamps (keep sub-second precision: time1/time2 are envelope-stack peaks)
     ts1 = np.array([UTCDateTime(t).timestamp for t in df.time1.values])
